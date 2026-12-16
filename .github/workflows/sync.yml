@@ -10,6 +10,10 @@ on:
   schedule:
     - cron: "23 */6 * * *"
   workflow_dispatch:
+  # このファイルを変えたときにも動かす（組み込みのトークンでの push では起動しないので、繰り返しにはならない）
+  push:
+    branches: [main]
+    paths: [".github/workflows/sync.yml"]
 
 permissions:
   contents: read
