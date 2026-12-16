@@ -1,0 +1,73 @@
+name: Sync
+
+# このリポジトリは GitHub Marketplace に載せるための写し。正本は j19015/lgtmkit の action/。
+# j19015/lgtmkit に新しい action-v<版> のリリースが出たら、その中身をここに写し、
+# v<版> のタグとリリースを作り、v<メジャー> のタグを動かす。手で直さない（直すなら j19015/lgtmkit で）。
+# Marketplace の版の一覧は、リリースの画面で「Publish this Action to the GitHub Marketplace」を付けたときだけ増える。
+# 使う人の多くは @v1 を使うので、写しが進めば一覧が古くても動きは新しくなる。
+# 定期実行は、リポジトリに 60 日動きがないと GitHub が止める。止まったら Actions の画面で有効に戻すか、手で Run workflow する。
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Copy the latest release of j19015/lgtmkit/action
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: j19015/lgtmkit
+        run: |
+          set -euo pipefail
+          # リリースの一覧は新しい順とは限らず、拡張のリリースも混ざるので、タグから版の最大を選ぶ
+          version=$(gh api "repos/$UPSTREAM/git/matching-refs/tags/action-v" \
+            --jq '[.[].ref | ltrimstr("refs/tags/action-v") | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(split(".") | map(tonumber)) | last // empty')
+          if [ -z "$version" ]; then echo "::error::$UPSTREAM に action-v のタグが見つからない"; exit 1; fi
+          tag="action-v$version"
+          current=$(git tag --list 'v*.*.*' | sed 's/^v//' | sort -V | tail -n1)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$current" ] || [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n1)" != "$current" ]; then
+            src="$(mktemp -d)"
+            gh api "repos/$UPSTREAM/tarball/$tag" > "$src/src.tgz"
+            tar -xzf "$src/src.tgz" -C "$src" --strip-components=1
+            test -f "$src/action/action.yml"
+            # 消えたファイルを残さないよう、.git と .github 以外を消してから写す
+            # （写すのは action/ と LICENSE だけ。action/ に .github/workflows を置くと、組み込みのトークンでは push できない）
+            find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+            cp -R "$src/action/." .
+            cp "$src/LICENSE" LICENSE
+            bash test.sh
+            git add -A
+            git diff --cached --quiet || git commit -q -m "chore: $UPSTREAM の $tag を写す"
+            git tag "v$version"
+            current="$version"
+          else
+            echo "v$current が最新（$UPSTREAM は $tag）"
+          fi
+
+          # 途中で失敗しても次の実行で直るよう、タグ・v<メジャー>・リリースは毎回そろっているか確かめる
+          major="v${current%%.*}"
+          git tag -f "$major" "v$current"
+          git push --atomic origin HEAD:main "v$current" "+refs/tags/$major:refs/tags/$major"
+          if ! gh release view "v$current" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "v$current" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "v$current" \
+              --notes "Copied from https://github.com/$UPSTREAM/releases/tag/action-v$current . Use \`j19015/lgtmkit-action@$major\` or pin the commit SHA $(git rev-parse "v$current^{commit}")."
+          fi
